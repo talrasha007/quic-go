@@ -259,7 +259,7 @@ func TestChromeCryptoSplitFirstInitialCarriesHeadAndTail(t *testing.T) {
 	for i := range hello {
 		hello[i] = byte(i)
 	}
-	tp.initialStream.Write(hello)
+	require.NoError(t, tp.cryptoStreamManager.Write(protocol.EncryptionInitial, hello))
 
 	tp.pnManager.EXPECT().PeekPacketNumber(protocol.PacketNumberSpaceInitial).
 		Return(protocol.PacketNumber(1), protocol.PacketNumberLen1)

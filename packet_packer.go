@@ -129,8 +129,7 @@ type packetPacker struct {
 	perspective protocol.Perspective
 	cryptoSetup sealingManager
 
-	initialStream   *initialCryptoStream
-	handshakeStream *cryptoStream
+	cryptoStreamManager *cryptoStreamManager
 
 	token []byte
 
@@ -158,8 +157,7 @@ var _ packer = &packetPacker{}
 func newPacketPacker(
 	srcConnID protocol.ConnectionID,
 	getDestConnID func() protocol.ConnectionID,
-	initialStream *initialCryptoStream,
-	handshakeStream *cryptoStream,
+	cryptoStreamManager *cryptoStreamManager,
 	packetNumberManager packetNumberManager,
 	retransmissionQueue *retransmissionQueue,
 	cryptoSetup sealingManager,
@@ -178,8 +176,7 @@ func newPacketPacker(
 		cryptoSetup:         cryptoSetup,
 		getDestConnID:       getDestConnID,
 		srcConnID:           srcConnID,
-		initialStream:       initialStream,
-		handshakeStream:     handshakeStream,
+		cryptoStreamManager: cryptoStreamManager,
 		retransmissionQueue: retransmissionQueue,
 		datagramQueue:       datagramQueue,
 		perspective:         perspective,
@@ -586,31 +583,13 @@ func (p *packetPacker) maybeGetCryptoPacket(
 		return nil, payload{length: 0}
 	}
 
-	var hasCryptoData func() bool
-	var popCryptoFrame func(maxLen protocol.ByteCount) *wire.CryptoFrame
-	var pendingCryptoLen func() protocol.ByteCount
-	var cryptoWriteOffset func() protocol.ByteCount
-	var popCryptoFrameTail func(dataLen protocol.ByteCount) *wire.CryptoFrame
-	//nolint:exhaustive // Initial and Handshake are the only two encryption levels here.
-	switch encLevel {
-	case protocol.EncryptionInitial:
-		hasCryptoData = p.initialStream.HasData
-		popCryptoFrame = p.initialStream.PopCryptoFrame
-		pendingCryptoLen = p.initialStream.PendingLen
-		cryptoWriteOffset = p.initialStream.WriteOffset
-		popCryptoFrameTail = p.initialStream.PopCryptoFrameTail
-	case protocol.EncryptionHandshake:
-		hasCryptoData = p.handshakeStream.HasData
-		popCryptoFrame = p.handshakeStream.PopCryptoFrame
-		pendingCryptoLen = p.handshakeStream.PendingLen
-		cryptoWriteOffset = p.handshakeStream.WriteOffset
-	}
 	handler := p.retransmissionQueue.AckHandler(encLevel)
 	hasRetransmission := p.retransmissionQueue.HasData(encLevel)
+	hasCryptoData := p.cryptoStreamManager.HasData(encLevel)
 
-	ack := p.acks.GetAckFrame(encLevel, now, !hasRetransmission && !hasCryptoData())
+	ack := p.acks.GetAckFrame(encLevel, now, !hasRetransmission && !hasCryptoData)
 	var pl payload
-	if !hasCryptoData() && !hasRetransmission && ack == nil {
+	if !hasCryptoData && !hasRetransmission && ack == nil {
 		if !addPingIfEmpty {
 			// nothing to send
 			return nil, payload{}
@@ -633,7 +612,7 @@ func (p *packetPacker) maybeGetCryptoPacket(
 	// the Finished following in the next one; quic-go packs both into a single
 	// packet. Returning the ACK alone leaves the CRYPTO for the next datagram,
 	// which the send loop packs immediately afterwards.
-	if !hasRetransmission && p.splitAckFromCrypto(encLevel) && pl.ack != nil && hasCryptoData() {
+	if !hasRetransmission && p.splitAckFromCrypto(encLevel) && pl.ack != nil && hasCryptoData {
 		return hdr, pl
 	}
 	if hasRetransmission {
@@ -655,13 +634,13 @@ func (p *packetPacker) maybeGetCryptoPacket(
 		// A ClientHello too large for one Initial is not simply cut in two: the
 		// first packet carries its head and its tail, and the middle follows in
 		// later packets. See chromeCryptoSplit.
-		if p.chaosProtection && encLevel == protocol.EncryptionInitial &&
-			pendingCryptoLen != nil && popCryptoFrameTail != nil && cryptoWriteOffset() == 0 {
-			first, last := chromeCryptoSplit(pendingCryptoLen(), cryptoWriteOffset(), maxPacketSize, p.rand.IntN)
+		if initial := p.cryptoStreamManager.initialStream; p.chaosProtection && encLevel == protocol.EncryptionInitial &&
+			initial != nil && initial.WriteOffset() == 0 {
+			first, last := chromeCryptoSplit(initial.PendingLen(), initial.WriteOffset(), maxPacketSize, p.rand.IntN)
 			if first > 0 && last > 0 {
 				// Take the tail before the head, or the head pop consumes it.
-				tail := popCryptoFrameTail(last)
-				head := popCryptoFrame(first + cryptoFrameHeaderLen(cryptoWriteOffset(), first))
+				tail := initial.PopCryptoFrameTail(last)
+				head := initial.PopCryptoFrame(first + cryptoFrameHeaderLen(initial.WriteOffset(), first))
 				for _, cf := range []*wire.CryptoFrame{head, tail} {
 					if cf == nil {
 						continue
@@ -673,8 +652,8 @@ func (p *packetPacker) maybeGetCryptoPacket(
 				return hdr, pl
 			}
 		}
-		for hasCryptoData() {
-			cf := popCryptoFrame(maxPacketSize)
+		for p.cryptoStreamManager.HasData(encLevel) {
+			cf := p.cryptoStreamManager.PopCryptoFrame(encLevel, maxPacketSize)
 			if cf == nil {
 				break
 			}
